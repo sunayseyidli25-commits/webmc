@@ -1,0 +1,6 @@
+{
+  "name": "KuzeyMC",
+  "description": "Tarayıcı üzerinden indirmeden oynanabilen modern Minecraft sunucu platformu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
