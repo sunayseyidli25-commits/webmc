@@ -54,11 +54,11 @@ export function PlayPage() {
     };
   }, []);
 
-  // Listen for WebGL context loss notifications from the embedded Eaglercraft iframe
+  // Listen for WebGL context loss notifications from the embedded ZefirCraft iframe
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
-      if (event.data && event.data.type === 'kuzeymc:webglcontextlost') {
+      if (event.data && event.data.type === 'zefircraft:webglcontextlost') {
         setWebglLost(true);
       }
     };
@@ -236,10 +236,10 @@ export function PlayPage() {
                   Oyun İstemcisi Henüz Yüklenmedi
                 </h1>
                 <p className="mt-2 text-sm leading-relaxed text-slate-300">
-                  Tarayıcı istemcisini başlatmak için yönetici panelinden Eaglercraft{' '}
+                  Tarayıcı istemcisini başlatmak için yönetici panelinden{' '}
                   <code className="font-mono text-sky-300">.zip</code> veya{' '}
-                  <code className="font-mono text-sky-300">.html</code> dosyasını yüklemeniz
-                  gerekiyor.
+                  <code className="font-mono text-sky-300">.html</code> oyun istemcisi dosyasını
+                  yüklemeniz gerekiyor.
                 </p>
               </div>
             </div>
@@ -298,7 +298,7 @@ export function PlayPage() {
         <>
           <iframe
             key={iframeKey}
-            title="Eaglercraft 26.2 Web İstemcisi"
+            title="ZefirCraft Web İstemcisi"
             src={clientSrc}
             className="h-full w-full border-0 bg-black"
             allow="fullscreen; autoplay; clipboard-read; clipboard-write"

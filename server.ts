@@ -5,6 +5,7 @@ import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
 import AdmZip from 'adm-zip';
+import {patchEaglercraftClientHtml} from './server/eaglerPatcher';
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const ROOT_DIR = process.cwd();
@@ -27,7 +28,7 @@ const SESSION_SECRET =
 
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
 const PRESENCE_TTL_MS = 1000 * 45; // 45 seconds heartbeat window
-const DEVICE_COOKIE_NAME = 'kuzeymc_admin_device';
+const DEVICE_COOKIE_NAME = 'zefircraft_admin_device';
 
 interface PersistedConfig {
   wsUrl: string;
@@ -41,8 +42,8 @@ interface PersistedConfig {
 
 const DEFAULT_CONFIG: PersistedConfig = {
   wsUrl: 'wss://ws.example.com',
-  serverName: 'KuzeyMC',
-  motd: 'Tarayıcıdan İndirmeden Oyna · Kış Sezonu',
+  serverName: 'ZefirCraft',
+  motd: 'Tarayıcıdan İndirmeden Oyna · zefircraft.us.ci',
   adminPasswordHash: null,
   adminPasswordSalt: null,
   adminDeviceTokenHash: null,
@@ -67,12 +68,13 @@ function readConfig(): PersistedConfig {
   try {
     const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PersistedConfig>;
+    const rawName =
+      typeof parsed.serverName === 'string' && parsed.serverName
+        ? parsed.serverName
+        : DEFAULT_CONFIG.serverName;
     return {
       wsUrl: typeof parsed.wsUrl === 'string' && parsed.wsUrl ? parsed.wsUrl : DEFAULT_CONFIG.wsUrl,
-      serverName:
-        typeof parsed.serverName === 'string' && parsed.serverName
-          ? parsed.serverName
-          : DEFAULT_CONFIG.serverName,
+      serverName: rawName === 'KuzeyMC' ? DEFAULT_CONFIG.serverName : rawName,
       motd: typeof parsed.motd === 'string' ? parsed.motd : DEFAULT_CONFIG.motd,
       adminPasswordHash:
         typeof parsed.adminPasswordHash === 'string' ? parsed.adminPasswordHash : null,
@@ -558,6 +560,11 @@ async function startServer() {
           clearClientFilesPreserveReadme();
           const targetIndex = path.join(CLIENT_DIR, 'index.html');
           fs.copyFileSync(uploadedFile.path, targetIndex);
+          try {
+            patchEaglercraftClientHtml(targetIndex, ROOT_DIR);
+          } catch (patchErr) {
+            console.warn('Client patch warning:', patchErr);
+          }
           const clientStatus = getClientFilesStatus();
           res.json({
             ok: true,
@@ -659,6 +666,12 @@ async function startServer() {
           return;
         }
 
+        try {
+          patchEaglercraftClientHtml(indexPath, ROOT_DIR);
+        } catch (patchErr) {
+          console.warn('Client patch warning:', patchErr);
+        }
+
         res.json({
           ok: true,
           clientReady: clientStatus.ready,
@@ -697,7 +710,7 @@ async function startServer() {
   var ua = navigator.userAgent || '';
   var isCoarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
   var isMobile = /(Android|iPhone|iPad|iPod|Mobi)/i.test(ua) || isCoarse;
-  window.__KUZEYMC_MOBILE__ = isMobile;
+  window.__ZEFIRCRAFT_MOBILE__ = isMobile;
   if (isMobile) {
     // Ensure direct /client/index.html mobile visits also get mobile-low + gpu=weak
     try {
@@ -735,13 +748,13 @@ async function startServer() {
             powerPreference: 'default'
           });
           var ctx = origGetContext.call(this, type, nextAttrs) || origGetContext.call(this, type, attrs);
-          if (this && !this.__kuzeymcCtxHooked) {
-            this.__kuzeymcCtxHooked = true;
+          if (this && !this.__zefircraftCtxHooked) {
+            this.__zefircraftCtxHooked = true;
             this.addEventListener('webglcontextlost', function (ev) {
               try { ev.preventDefault(); } catch (err) {}
               try {
                 if (window.parent && window.parent !== window) {
-                  window.parent.postMessage({ type: 'kuzeymc:webglcontextlost' }, window.location.origin);
+                  window.parent.postMessage({ type: 'zefircraft:webglcontextlost' }, window.location.origin);
                 }
               } catch (err) {}
             }, false);
@@ -757,11 +770,19 @@ async function startServer() {
       const postOptsScript = `<script>
 (function(){
   var cfg = ${JSON.stringify({addr: config.wsUrl, name: config.serverName})};
-  window.__KUZEYMC_SERVER__ = cfg;
+  window.__ZEFIRCRAFT_SERVER__ = cfg;
+  try {
+    // One-time migration so browsers that cached en_us options pick up Turkish on launch
+    if (window.localStorage && !window.localStorage.getItem('zefircraft_tr_v1')) {
+      window.localStorage.removeItem('_eaglercraftX.g');
+      window.localStorage.setItem('zefircraft_tr_v1', '1');
+    }
+  } catch (e) {}
   var opts = window.eaglercraftXOpts;
   if (opts && typeof opts === 'object') {
     opts.servers = [{ addr: cfg.addr, name: cfg.name }];
-    if (window.__KUZEYMC_MOBILE__ || (window.__eaglerDeviceProfile && window.__eaglerDeviceProfile.mobile)) {
+    opts.lang = 'tr_tr';
+    if (window.__ZEFIRCRAFT_MOBILE__ || (window.__eaglerDeviceProfile && window.__eaglerDeviceProfile.mobile)) {
       // Reduce mobile GPU/Wasm memory pressure to avoid GpuOutOfMemoryException
       opts.meshWorkers = false;
       opts.allowVoiceClient = false;
@@ -771,7 +792,7 @@ async function startServer() {
   }
   var rotateEl = document.getElementById('rotate_device');
   if (rotateEl) {
-    rotateEl.innerHTML = '<div class="phone" aria-hidden="true"></div><div><strong>Ekranı Yatay Çevirin</strong>Eaglercraft telefonlarda yatay modda çalışır.</div>';
+    rotateEl.innerHTML = '<div class="phone" aria-hidden="true"></div><div><strong>Ekranı Yatay Çevirin</strong>ZefirCraft telefonlarda yatay modda çalışır.</div>';
   }
 })();
 </script>`;

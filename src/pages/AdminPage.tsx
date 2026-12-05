@@ -35,7 +35,7 @@ export function AdminPage() {
 
   const [info, setInfo] = useState<AdminServerInfo | null>(null);
   const [wsUrl, setWsUrl] = useState('wss://ws.example.com');
-  const [serverName, setServerName] = useState('KuzeyMC');
+  const [serverName, setServerName] = useState('ZefirCraft');
   const [motd, setMotd] = useState('');
   const [saveMessage, setSaveMessage] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
   const [saving, setSaving] = useState(false);
@@ -321,7 +321,7 @@ export function AdminPage() {
               to="/"
               className="font-display text-lg font-bold text-slate-50 hover:text-sky-300 transition-colors whitespace-nowrap shrink-0"
             >
-              {info?.serverName ?? 'KuzeyMC'}
+              {info?.serverName ?? 'ZefirCraft'}
             </Link>
             <span aria-hidden="true" className="text-slate-600">
               /

@@ -31,7 +31,7 @@ export function HeroSection({config}: HeroSectionProps) {
           {/* Left column: Value proposition, live counter, primary CTA */}
           <div className="flex flex-col justify-center lg:col-span-6">
             <p className="text-sm font-medium text-sky-300">
-              {config.motd || 'Tarayıcıdan İndirmeden Oyna · Kış Sezonu'}
+              {config.motd || 'Tarayıcıdan İndirmeden Oyna · zefircraft.us.ci'}
             </p>
 
             <h1 className="mt-3 font-display text-4xl font-bold tracking-tight text-slate-50 text-balance sm:text-5xl lg:text-[3.25rem] lg:leading-[1.08]">
@@ -95,7 +95,7 @@ export function HeroSection({config}: HeroSectionProps) {
               {!imgError ? (
                 <img
                   src={HERO_IMAGE}
-                  alt="KuzeyMC kış temalı kale ve kuzey ışıkları"
+                  alt="ZefirCraft kış temalı kale ve kuzey ışıkları"
                   referrerPolicy="no-referrer"
                   onError={() => setImgError(true)}
                   className="h-full w-full object-cover"
@@ -103,7 +103,7 @@ export function HeroSection({config}: HeroSectionProps) {
               ) : (
                 <div className="flex h-full min-h-[300px] items-center justify-center bg-gradient-to-br from-[#0E1522] via-[#132036] to-[#070B12] p-8 text-center">
                   <span className="font-display text-2xl font-semibold text-sky-300">
-                    {config.serverName} · Kış Arenası
+                    {config.serverName} · zefircraft.us.ci
                   </span>
                 </div>
               )}
@@ -112,7 +112,7 @@ export function HeroSection({config}: HeroSectionProps) {
                 className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#070B12]/80 via-[#070B12]/15 to-transparent"
               />
               <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-4 px-5 py-4 text-xs text-slate-300">
-                <span>Eaglercraft 26.2 Web İstemcisi</span>
+                <span>ZefirCraft · zefircraft.us.ci</span>
                 <span aria-hidden="true" className="text-slate-600">
                   ·
                 </span>

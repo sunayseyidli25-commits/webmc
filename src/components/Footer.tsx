@@ -13,7 +13,8 @@ export function Footer({serverName, showAdminEntry}: FooterProps) {
         <div>
           <span className="font-display text-lg font-bold text-slate-100">{serverName}</span>
           <p className="mt-1 text-xs text-slate-500">
-            © {new Date().getFullYear()} {serverName}. Tarayıcı tabanlı Minecraft sunucu platformu.
+            © {new Date().getFullYear()} {serverName} · zefircraft.us.ci — Tarayıcı tabanlı
+            Minecraft sunucu platformu.
           </p>
         </div>
 

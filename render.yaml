@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: kuzeymc-web
+    name: zefircraft-web
     runtime: node
     plan: free
     buildCommand: npm install --include=dev && npm run build

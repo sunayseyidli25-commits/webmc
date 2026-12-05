@@ -7,8 +7,8 @@ import type {PublicServerConfig} from '../types/server';
 
 const FALLBACK_CONFIG: PublicServerConfig = {
   wsUrl: 'wss://ws.example.com',
-  serverName: 'KuzeyMC',
-  motd: 'Tarayıcıdan İndirmeden Oyna · Kış Sezonu',
+  serverName: 'ZefirCraft',
+  motd: 'Tarayıcıdan İndirmeden Oyna · zefircraft.us.ci',
   activePlayers: 0,
   clientReady: false,
   clientFiles: {
