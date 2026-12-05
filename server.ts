@@ -3,12 +3,20 @@ import express, {type Request, type Response, type NextFunction} from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import net from 'net';
+import {Readable} from 'stream';
+import {pipeline} from 'stream/promises';
+import type {ReadableStream as WebReadableStream} from 'stream/web';
 import multer from 'multer';
 import AdmZip from 'adm-zip';
 import {patchEaglercraftClientHtml} from './server/eaglerPatcher';
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const ROOT_DIR = process.cwd();
+const DEFAULT_CLIENT_SOURCE_URL =
+  'https://cdn.eaglercraft.net/objects/dl/26.2/eaglercraft-26.2-a5b6b433-e7627d3f.zip';
+const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT_MS = 180_000;
 
 // Directories for persisted server settings and uploaded Eaglercraft static client files
 const DATA_DIR = process.env.DATA_DIR
@@ -40,18 +48,39 @@ interface PersistedConfig {
   updatedAt: string;
 }
 
-const DEFAULT_CONFIG: PersistedConfig = {
-  wsUrl: 'wss://ws.example.com',
-  serverName: 'ZefirCraft',
-  motd: 'Tarayıcıdan İndirmeden Oyna · zefircraft.us.ci',
-  adminPasswordHash: null,
-  adminPasswordSalt: null,
-  adminDeviceTokenHash: null,
-  updatedAt: new Date().toISOString(),
-};
+function buildDefaultConfig(): PersistedConfig {
+  const envWsRaw = typeof process.env.WS_URL === 'string' ? process.env.WS_URL.trim() : '';
+  const envWsValid = envWsRaw ? validateWsUrl(envWsRaw) : {valid: false};
+  const envNameRaw =
+    typeof process.env.SERVER_NAME === 'string' ? process.env.SERVER_NAME.trim() : '';
+  const envMotdRaw =
+    typeof process.env.SERVER_MOTD === 'string' ? process.env.SERVER_MOTD.trim() : '';
+
+  return {
+    wsUrl:
+      envWsValid.valid && envWsValid.normalized ? envWsValid.normalized : 'wss://ws.example.com',
+    serverName:
+      envNameRaw.length >= 1 && envNameRaw.length <= 40 ? envNameRaw : 'ZefirCraft',
+    motd:
+      envMotdRaw.length > 0 && envMotdRaw.length <= 120
+        ? envMotdRaw
+        : 'Tarayıcıdan İndirmeden Oyna · zefircraft.us.ci',
+    adminPasswordHash: null,
+    adminPasswordSalt: null,
+    adminDeviceTokenHash: null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+const DEFAULT_CONFIG: PersistedConfig = buildDefaultConfig();
 
 // In-memory store for active browser player sessions on /play
 const activeSessions = new Map<string, number>();
+
+// Single-flight background state for automatic Eaglercraft client provisioning
+let clientProvisioning = false;
+let lastClientProvisionError: string | null = null;
+let provisioningPromise: Promise<boolean> | null = null;
 
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -62,8 +91,9 @@ function ensureDataDir(): void {
 function readConfig(): PersistedConfig {
   ensureDataDir();
   if (!fs.existsSync(CONFIG_FILE)) {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
-    return {...DEFAULT_CONFIG};
+    const initial = buildDefaultConfig();
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(initial, null, 2), 'utf8');
+    return initial;
   }
   try {
     const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
@@ -326,6 +356,315 @@ function validateWsUrl(input: string): {valid: boolean; normalized?: string; err
   }
 }
 
+class ClientInstallError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  const ipType = net.isIP(host);
+  if (ipType === 4) {
+    const octets = host.split('.').map(Number);
+    const [a, b] = octets;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  } else if (ipType === 6) {
+    if (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateExternalClientSourceUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new ClientInstallError('Geçersiz istemci indirme bağlantısı.', 500);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new ClientInstallError('İstemci indirme bağlantısı HTTPS veya HTTP olmalıdır.', 500);
+  }
+  if (isPrivateOrLoopbackHost(parsed.hostname)) {
+    throw new ClientInstallError('Yerel veya özel ağ adreslerinden indirme engellendi.', 403);
+  }
+  return parsed;
+}
+
+function moveFileSafe(srcPath: string, destPath: string): void {
+  fs.mkdirSync(path.dirname(destPath), {recursive: true});
+  try {
+    fs.renameSync(srcPath, destPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') {
+      fs.copyFileSync(srcPath, destPath);
+      fs.unlinkSync(srcPath);
+    } else {
+      throw err;
+    }
+  }
+}
+
+function copyTreeMerge(srcDir: string, destDir: string): void {
+  for (const entry of fs.readdirSync(srcDir, {withFileTypes: true})) {
+    if (entry.name === 'README.md') continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (!destPath.startsWith(destDir + path.sep)) {
+      throw new ClientInstallError('Güvenlik ihlali: Hedef dizin dışına yazım engellendi.');
+    }
+    if (entry.isDirectory()) {
+      fs.mkdirSync(destPath, {recursive: true});
+      copyTreeMerge(srcPath, destPath);
+    } else if (entry.isFile()) {
+      moveFileSafe(srcPath, destPath);
+    }
+  }
+}
+
+// Isolate AdmZip buffers inside a dedicated helper so GC can reclaim ZIP memory before HTML patching
+function extractZipToStagingDir(zipFilePath: string, stagingDir: string): void {
+  const zip = new AdmZip(zipFilePath);
+  const entries = zip.getEntries();
+  if (entries.length === 0) {
+    throw new ClientInstallError('Yüklenen ZIP dosyası boş.');
+  }
+  if (entries.length > 500) {
+    throw new ClientInstallError('ZIP arşivi çok fazla dosya içeriyor.');
+  }
+
+  const MAX_UNCOMPRESSED_BYTES = 250 * 1024 * 1024;
+  let totalUncompressed = 0;
+
+  interface ValidatedEntry {
+    entry: AdmZip.IZipEntry;
+    segments: string[];
+  }
+  const validatedEntries: ValidatedEntry[] = [];
+
+  for (const entry of entries) {
+    if (entry.isDirectory) continue;
+    const normalized = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normalized || normalized.includes('\0')) continue;
+    if (normalized.startsWith('__MACOSX/') || normalized.endsWith('/.DS_Store')) continue;
+
+    const segments = normalized.split('/').filter(Boolean);
+    if (segments.length === 0 || segments.some((s) => s === '.' || s === '..')) {
+      throw new ClientInstallError('Güvenlik ihlali: Geçersiz arşiv yolu tespit edildi.');
+    }
+
+    totalUncompressed += Math.max(0, entry.header.size || 0);
+    if (totalUncompressed > MAX_UNCOMPRESSED_BYTES) {
+      throw new ClientInstallError('Arşiv boyutu izin verilen sınırı aşıyor.');
+    }
+
+    validatedEntries.push({entry, segments});
+  }
+
+  if (validatedEntries.length === 0) {
+    throw new ClientInstallError('ZIP arşivinde geçerli istemci dosyası bulunamadı.');
+  }
+
+  const firstFolder = validatedEntries[0].segments.length > 1 ? validatedEntries[0].segments[0] : null;
+  const hasCommonWrapper =
+    firstFolder !== null &&
+    validatedEntries.every((item) => item.segments.length > 1 && item.segments[0] === firstFolder);
+
+  for (const item of validatedEntries) {
+    const relSegments = hasCommonWrapper ? item.segments.slice(1) : item.segments;
+    if (relSegments.length === 0) continue;
+    const relPath = relSegments.join('/');
+    if (relPath === 'README.md') continue;
+
+    const destPath = path.resolve(stagingDir, relPath);
+    if (!destPath.startsWith(stagingDir + path.sep)) {
+      throw new ClientInstallError('Güvenlik ihlali: Hedef dizin dışına yazım engellendi.');
+    }
+
+    fs.mkdirSync(path.dirname(destPath), {recursive: true});
+    fs.writeFileSync(destPath, item.entry.getData());
+  }
+}
+
+// Validate, extract, patch (Turkish + ZefirCraft), and atomically publish a client .zip or .html file
+function installClientFromArchiveFile(sourceFilePath: string, originalName: string): void {
+  const lowerName = originalName.toLowerCase();
+  const isZip = lowerName.endsWith('.zip');
+  const isHtml = lowerName.endsWith('.html') || lowerName.endsWith('.htm');
+
+  if (!isZip && !isHtml) {
+    throw new ClientInstallError('Yalnızca .zip veya .html dosyaları desteklenir.');
+  }
+
+  ensureDataDir();
+  if (!fs.existsSync(TMP_UPLOAD_DIR)) {
+    fs.mkdirSync(TMP_UPLOAD_DIR, {recursive: true});
+  }
+  const stagingDir = path.join(TMP_UPLOAD_DIR, `staging-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.mkdirSync(stagingDir, {recursive: true});
+
+  try {
+    const stagedIndex = path.join(stagingDir, 'index.html');
+    if (isHtml) {
+      fs.copyFileSync(sourceFilePath, stagedIndex);
+    } else {
+      extractZipToStagingDir(sourceFilePath, stagingDir);
+      if (!fs.existsSync(stagedIndex)) {
+        const largestHtml = findLargestHtmlInDir(stagingDir);
+        if (largestHtml) {
+          if (path.dirname(largestHtml.path) === stagingDir) {
+            fs.renameSync(largestHtml.path, stagedIndex);
+          } else {
+            fs.copyFileSync(largestHtml.path, stagedIndex);
+          }
+        }
+      }
+    }
+
+    if (!fs.existsSync(stagedIndex)) {
+      throw new ClientInstallError('Arşiv içinde çalıştırılabilir bir .html istemci dosyası bulunamadı.');
+    }
+
+    try {
+      patchEaglercraftClientHtml(stagedIndex, ROOT_DIR);
+    } catch (patchErr) {
+      console.warn('Client patch warning:', patchErr);
+    }
+
+    clearClientFilesPreserveReadme();
+    copyTreeMerge(stagingDir, CLIENT_DIR);
+    lastClientProvisionError = null;
+  } finally {
+    if (fs.existsSync(stagingDir)) {
+      try {
+        fs.rmSync(stagingDir, {recursive: true, force: true});
+      } catch {
+        // Ignore staging cleanup failure
+      }
+    }
+  }
+}
+
+async function downloadFileWithLimit(sourceUrl: URL, destPath: string): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(sourceUrl.toString(), {
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        Accept: '*/*',
+        'User-Agent': 'ZefirCraft-Server/1.0',
+      },
+    });
+    if (!res.ok || !res.body) {
+      throw new ClientInstallError(`İstemci indirilemedi (HTTP ${res.status}).`, 502);
+    }
+    if (res.url) {
+      validateExternalClientSourceUrl(res.url);
+    }
+
+    const contentLength = Number(res.headers.get('content-length') || 0);
+    if (contentLength > MAX_DOWNLOAD_BYTES) {
+      throw new ClientInstallError('Uzak istemci arşivi izin verilen boyut sınırını aşıyor.', 502);
+    }
+
+    let downloaded = 0;
+    const nodeReadable = Readable.fromWeb(res.body as unknown as WebReadableStream);
+    nodeReadable.on('data', (chunk: Buffer) => {
+      downloaded += chunk.length;
+      if (downloaded > MAX_DOWNLOAD_BYTES) {
+        nodeReadable.destroy(new ClientInstallError('İndirilen dosya izin verilen sınırı aştı.', 502));
+      }
+    });
+
+    await pipeline(nodeReadable, fs.createWriteStream(destPath));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Download and patch the default Eaglercraft 26.2 client in the background when /client/index.html is missing
+function ensureClientInstalledAsync(force = false): Promise<boolean> {
+  const indexPath = path.join(CLIENT_DIR, 'index.html');
+  if (!force && fs.existsSync(indexPath)) {
+    lastClientProvisionError = null;
+    return Promise.resolve(true);
+  }
+  if (provisioningPromise) {
+    return provisioningPromise;
+  }
+
+  clientProvisioning = true;
+  lastClientProvisionError = null;
+
+  provisioningPromise = (async () => {
+    ensureDataDir();
+    if (!fs.existsSync(TMP_UPLOAD_DIR)) {
+      fs.mkdirSync(TMP_UPLOAD_DIR, {recursive: true});
+    }
+    const rawSource = (process.env.CLIENT_SOURCE_URL || DEFAULT_CLIENT_SOURCE_URL).trim();
+    const downloadPath = path.join(
+      TMP_UPLOAD_DIR,
+      `auto-client-${Date.now()}${rawSource.toLowerCase().includes('.html') ? '.html' : '.zip'}`,
+    );
+
+    try {
+      const validatedUrl = validateExternalClientSourceUrl(rawSource);
+      console.log(`Downloading Eaglercraft client from ${validatedUrl.origin}...`);
+      await downloadFileWithLimit(validatedUrl, downloadPath);
+      const inferredName = validatedUrl.pathname.toLowerCase().endsWith('.html')
+        ? 'index.html'
+        : 'client.zip';
+      installClientFromArchiveFile(downloadPath, inferredName);
+      console.log('Eaglercraft client automatically downloaded and patched for ZefirCraft.');
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Otomatik istemci kurulumu başarısız oldu.';
+      lastClientProvisionError = msg;
+      console.error('Auto-install client failed:', msg);
+      return false;
+    } finally {
+      clientProvisioning = false;
+      provisioningPromise = null;
+      if (fs.existsSync(downloadPath)) {
+        try {
+          fs.unlinkSync(downloadPath);
+        } catch {
+          // Ignore temp download cleanup error
+        }
+      }
+    }
+  })();
+
+  return provisioningPromise;
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -354,6 +693,8 @@ async function startServer() {
       motd: config.motd,
       activePlayers,
       clientReady: clientStatus.ready,
+      clientProvisioning,
+      clientError: lastClientProvisionError,
       clientFiles: clientStatus.files,
       showAdminEntry,
     });
@@ -471,6 +812,8 @@ async function startServer() {
       activePlayers,
       envManaged: getEnvAdminPassword() !== null,
       clientReady: clientStatus.ready,
+      clientProvisioning,
+      clientError: lastClientProvisionError,
       clientFiles: clientStatus.files,
     });
   });
@@ -529,6 +872,10 @@ async function startServer() {
 
   // Protected endpoint to upload and extract Eaglercraft .zip or single .html client into /client/
   app.post('/api/admin/upload-client', requireAdminAuth, (req, res) => {
+    if (!verifyRequestOrigin(req)) {
+      res.status(403).json({error: 'Geçersiz istek kaynağı.'});
+      return;
+    }
     req.setTimeout(180000);
     uploadClientMiddleware(req, res, (uploadErr) => {
       if (uploadErr) {
@@ -547,139 +894,20 @@ async function startServer() {
       }
 
       try {
-        const lowerName = uploadedFile.originalname.toLowerCase();
-        const isZip = lowerName.endsWith('.zip');
-        const isHtml = lowerName.endsWith('.html') || lowerName.endsWith('.htm');
-
-        if (!isZip && !isHtml) {
-          res.status(400).json({error: 'Yalnızca .zip veya .html dosyaları desteklenir.'});
-          return;
-        }
-
-        if (isHtml) {
-          clearClientFilesPreserveReadme();
-          const targetIndex = path.join(CLIENT_DIR, 'index.html');
-          fs.copyFileSync(uploadedFile.path, targetIndex);
-          try {
-            patchEaglercraftClientHtml(targetIndex, ROOT_DIR);
-          } catch (patchErr) {
-            console.warn('Client patch warning:', patchErr);
-          }
-          const clientStatus = getClientFilesStatus();
-          res.json({
-            ok: true,
-            clientReady: clientStatus.ready,
-            clientFiles: clientStatus.files,
-          });
-          return;
-        }
-
-        // Validate ZIP archive contents before extracting to prevent Zip Slip & zip bombs
-        const zip = new AdmZip(uploadedFile.path);
-        const entries = zip.getEntries();
-        if (entries.length === 0) {
-          res.status(400).json({error: 'Yüklenen ZIP dosyası boş.'});
-          return;
-        }
-        if (entries.length > 500) {
-          res.status(400).json({error: 'ZIP arşivi çok fazla dosya içeriyor.'});
-          return;
-        }
-
-        const MAX_UNCOMPRESSED_BYTES = 250 * 1024 * 1024;
-        let totalUncompressed = 0;
-
-        interface ValidatedEntry {
-          entry: AdmZip.IZipEntry;
-          segments: string[];
-        }
-        const validatedEntries: ValidatedEntry[] = [];
-
-        for (const entry of entries) {
-          if (entry.isDirectory) continue;
-          const normalized = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '');
-          if (!normalized || normalized.includes('\0')) continue;
-          if (normalized.startsWith('__MACOSX/') || normalized.endsWith('/.DS_Store')) continue;
-
-          const segments = normalized.split('/').filter(Boolean);
-          if (segments.length === 0 || segments.some((s) => s === '.' || s === '..')) {
-            res.status(400).json({error: 'Güvenlik ihlali: Geçersiz arşiv yolu tespit edildi.'});
-            return;
-          }
-
-          totalUncompressed += Math.max(0, entry.header.size || 0);
-          if (totalUncompressed > MAX_UNCOMPRESSED_BYTES) {
-            res.status(400).json({error: 'Arşiv boyutu izin verilen sınırı aşıyor.'});
-            return;
-          }
-
-          validatedEntries.push({entry, segments});
-        }
-
-        if (validatedEntries.length === 0) {
-          res.status(400).json({error: 'ZIP arşivinde geçerli istemci dosyası bulunamadı.'});
-          return;
-        }
-
-        // Strip single top-level wrapper directory if every file shares the same root folder
-        const firstFolder = validatedEntries[0].segments.length > 1 ? validatedEntries[0].segments[0] : null;
-        const hasCommonWrapper =
-          firstFolder !== null &&
-          validatedEntries.every((item) => item.segments.length > 1 && item.segments[0] === firstFolder);
-
-        clearClientFilesPreserveReadme();
-
-        for (const item of validatedEntries) {
-          const relSegments = hasCommonWrapper ? item.segments.slice(1) : item.segments;
-          if (relSegments.length === 0) continue;
-          const relPath = relSegments.join('/');
-          if (relPath === 'README.md') continue;
-
-          const destPath = path.resolve(CLIENT_DIR, relPath);
-          if (!destPath.startsWith(CLIENT_DIR + path.sep)) {
-            res.status(400).json({error: 'Güvenlik ihlali: Hedef dizin dışına yazım engellendi.'});
-            return;
-          }
-
-          fs.mkdirSync(path.dirname(destPath), {recursive: true});
-          fs.writeFileSync(destPath, item.entry.getData());
-        }
-
-        // If the zip held a self-contained HTML with a custom name (e.g. 26.2 zeus), promote it to /client/index.html
-        const indexPath = path.join(CLIENT_DIR, 'index.html');
-        if (!fs.existsSync(indexPath)) {
-          const largestHtml = findLargestHtmlInDir(CLIENT_DIR);
-          if (largestHtml) {
-            if (path.dirname(largestHtml.path) === CLIENT_DIR) {
-              fs.renameSync(largestHtml.path, indexPath);
-            } else {
-              fs.copyFileSync(largestHtml.path, indexPath);
-            }
-          }
-        }
-
+        installClientFromArchiveFile(uploadedFile.path, uploadedFile.originalname);
         const clientStatus = getClientFilesStatus();
-        if (!clientStatus.ready) {
-          res.status(400).json({
-            error: 'ZIP içinde çalıştırılabilir bir .html istemci dosyası bulunamadı.',
-          });
-          return;
-        }
-
-        try {
-          patchEaglercraftClientHtml(indexPath, ROOT_DIR);
-        } catch (patchErr) {
-          console.warn('Client patch warning:', patchErr);
-        }
-
         res.json({
           ok: true,
           clientReady: clientStatus.ready,
           clientFiles: clientStatus.files,
         });
       } catch (err) {
+        if (err instanceof ClientInstallError) {
+          res.status(err.statusCode).json({error: err.message});
+          return;
+        }
         console.error('Client upload error:', err);
-        res.status(400).json({error: 'ZIP dosyası işlenemedi. Geçerli bir arşiv yükleyin.'});
+        res.status(400).json({error: 'Dosya işlenemedi. Geçerli bir .zip veya .html yükleyin.'});
       } finally {
         if (uploadedFile.path && fs.existsSync(uploadedFile.path)) {
           try {
@@ -689,6 +917,24 @@ async function startServer() {
           }
         }
       }
+    });
+  });
+
+  // Protected endpoint to manually trigger/retry automatic client download from configured CDN source
+  app.post('/api/admin/auto-install-client', requireAdminAuth, (req, res) => {
+    if (!verifyRequestOrigin(req)) {
+      res.status(403).json({error: 'Geçersiz istek kaynağı.'});
+      return;
+    }
+    const force = req.body?.force === true;
+    void ensureClientInstalledAsync(force);
+    const clientStatus = getClientFilesStatus();
+    res.json({
+      ok: true,
+      started: true,
+      clientReady: clientStatus.ready,
+      clientProvisioning,
+      clientError: lastClientProvisionError,
     });
   });
 
@@ -875,9 +1121,10 @@ async function startServer() {
   });
 
   // Serve remaining static Eaglercraft assets (classes.js, assets.epk, workers/*)
-  if (fs.existsSync(CLIENT_DIR)) {
-    app.use('/client', express.static(CLIENT_DIR));
+  if (!fs.existsSync(CLIENT_DIR)) {
+    fs.mkdirSync(CLIENT_DIR, {recursive: true});
   }
+  app.use('/client', express.static(CLIENT_DIR));
 
   // Return proper 404s for missing API or /client sub-resources instead of SPA HTML
   app.use('/api', (_req, res) => {
@@ -906,6 +1153,13 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://localhost:${PORT}`);
+    // Automatically provision Eaglercraft 26.2 client in the background if missing (e.g. fresh Render deploy)
+    if (
+      process.env.DISABLE_AUTO_CLIENT_DOWNLOAD !== 'true' &&
+      !fs.existsSync(path.join(CLIENT_DIR, 'index.html'))
+    ) {
+      void ensureClientInstalledAsync();
+    }
   });
 }
 

@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   FileWarning,
+  Loader2,
   Maximize2,
   Minimize2,
   RotateCw,
@@ -66,25 +67,37 @@ export function PlayPage() {
     return () => window.removeEventListener('message', onMessage);
   }, []);
 
-  // Load public server configuration and client readiness
+  // Load public server configuration and poll while client auto-provisioning runs
   useEffect(() => {
     let active = true;
-    fetch('/api/public-config')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: PublicServerConfig | null) => {
-        if (active && data) {
-          setConfig(data);
+    let pollTimer: number | undefined;
+
+    const loadConfig = async (isInitial: boolean) => {
+      try {
+        const res = await fetch('/api/public-config');
+        if (!res.ok) return;
+        const data = (await res.json()) as PublicServerConfig;
+        if (!active) return;
+        setConfig(data);
+        if (!data.clientReady && data.clientProvisioning) {
+          pollTimer = window.setTimeout(() => {
+            void loadConfig(false);
+          }, 2500);
         }
-      })
-      .catch(() => {
+      } catch {
         // Fallback handled in UI
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+      } finally {
+        if (active && isInitial) setLoading(false);
+      }
+    };
+
+    void loadConfig(true);
 
     return () => {
       active = false;
+      if (pollTimer !== undefined) {
+        window.clearTimeout(pollTimer);
+      }
     };
   }, []);
 
@@ -230,17 +243,39 @@ export function PlayPage() {
         <div className="flex h-full w-full items-center justify-center px-4 pt-14">
           <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-[#0E1522] p-6 sm:p-8">
             <div className="flex items-start gap-3.5">
-              <FileWarning className="mt-0.5 h-6 w-6 text-sky-400 shrink-0" aria-hidden="true" />
+              {config?.clientProvisioning ? (
+                <Loader2
+                  className="mt-0.5 h-6 w-6 animate-spin text-sky-400 shrink-0"
+                  aria-hidden="true"
+                />
+              ) : (
+                <FileWarning className="mt-0.5 h-6 w-6 text-sky-400 shrink-0" aria-hidden="true" />
+              )}
               <div>
                 <h1 className="font-display text-2xl font-bold text-slate-50">
-                  Oyun İstemcisi Henüz Yüklenmedi
+                  {config?.clientProvisioning
+                    ? 'Oyun İstemcisi Hazırlanıyor'
+                    : 'Oyun İstemcisi Henüz Hazır Değil'}
                 </h1>
-                <p className="mt-2 text-sm leading-relaxed text-slate-300">
-                  Tarayıcı istemcisini başlatmak için yönetici panelinden{' '}
-                  <code className="font-mono text-sky-300">.zip</code> veya{' '}
-                  <code className="font-mono text-sky-300">.html</code> oyun istemcisi dosyasını
-                  yüklemeniz gerekiyor.
-                </p>
+                {config?.clientProvisioning ? (
+                  <p className="mt-2 text-sm leading-relaxed text-slate-300">
+                    Sunucu oyun istemcisini otomatik olarak indirip Türkçe hazırlıyor. İşlem
+                    tamamlandığında oyun kendiliğinden başlayacaktır.
+                  </p>
+                ) : (
+                  <>
+                    <p className="mt-2 text-sm leading-relaxed text-slate-300">
+                      Tarayıcı istemcisini başlatmak için yönetici panelinden otomatik kurulumu
+                      başlatabilir veya{' '}
+                      <code className="font-mono text-sky-300">.zip</code> /{' '}
+                      <code className="font-mono text-sky-300">.html</code> istemci dosyasını
+                      yükleyebilirsiniz.
+                    </p>
+                    {config?.clientError && (
+                      <p className="mt-2 text-xs text-amber-300">{config.clientError}</p>
+                    )}
+                  </>
+                )}
               </div>
             </div>
 
@@ -251,7 +286,7 @@ export function PlayPage() {
               </div>
 
               <div className="flex items-center gap-3">
-                {config?.showAdminEntry && (
+                {config?.showAdminEntry && !config?.clientProvisioning && (
                   <Link
                     to="/admin"
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200 hover:border-sky-400/60 hover:text-sky-300"

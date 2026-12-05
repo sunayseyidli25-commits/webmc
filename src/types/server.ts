@@ -14,6 +14,8 @@ export interface PublicServerConfig {
   motd: string;
   activePlayers: number;
   clientReady: boolean;
+  clientProvisioning?: boolean;
+  clientError?: string | null;
   clientFiles: ClientFilesStatus;
   showAdminEntry?: boolean;
 }

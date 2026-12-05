@@ -6,6 +6,7 @@ import {
   Download,
   FileArchive,
   KeyRound,
+  Loader2,
   LogOut,
   Play,
   RefreshCw,
@@ -47,6 +48,7 @@ export function AdminPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [downloadingClient, setDownloadingClient] = useState(false);
+  const [startingAutoInstall, setStartingAutoInstall] = useState(false);
   const [uploadMessage, setUploadMessage] = useState<{type: 'ok' | 'err'; text: string} | null>(
     null,
   );
@@ -92,6 +94,15 @@ export function AdminPage() {
       fetchAdminInfo(token);
     }
   }, [token, fetchAdminInfo]);
+
+  // Poll admin info while background client provisioning is active
+  useEffect(() => {
+    if (!token || !info?.clientProvisioning) return;
+    const timer = window.setInterval(() => {
+      void fetchAdminInfo(token);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [token, info?.clientProvisioning, fetchAdminInfo]);
 
   const handleSetupSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -332,6 +343,41 @@ export function AdminPage() {
     }
   };
 
+  const handleAutoInstallClient = async (force = false) => {
+    if (!token || startingAutoInstall) return;
+    setStartingAutoInstall(true);
+    setUploadMessage(null);
+    try {
+      const res = await fetch('/api/admin/auto-install-client', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({force}),
+      });
+      if (res.status === 401) {
+        setToken(null);
+        setAuthError('Oturum süresi doldu, lütfen yeniden giriş yapın.');
+        return;
+      }
+      if (!res.ok) {
+        setUploadMessage({type: 'err', text: 'Otomatik kurulum başlatılamadı.'});
+        return;
+      }
+      setUploadMessage({
+        type: 'ok',
+        text: 'İstemci otomatik olarak indiriliyor ve Türkçe hazırlanıyor...',
+      });
+      await fetchAdminInfo(token);
+    } catch {
+      setUploadMessage({type: 'err', text: 'Otomatik kurulum başlatılırken bağlantı hatası oluştu.'});
+    } finally {
+      setStartingAutoInstall(false);
+    }
+  };
+
   const handleLogout = () => {
     setToken(null);
     setInfo(null);
@@ -548,7 +594,11 @@ export function AdminPage() {
                   <Play className="h-4 w-4 text-sky-400" aria-hidden="true" />
                 </div>
                 <p className="mt-2 text-sm font-semibold text-slate-100">
-                  {info?.clientReady ? 'Yüklü ve Hazır' : 'Dosya Bekleniyor'}
+                  {info?.clientReady
+                    ? 'Yüklü ve Hazır'
+                    : info?.clientProvisioning
+                      ? 'Otomatik İndiriliyor...'
+                      : 'Dosya Bekleniyor'}
                 </p>
               </div>
             </section>
@@ -648,8 +698,8 @@ export function AdminPage() {
               </section>
 
               <aside className="space-y-6 lg:col-span-5">
-                {/* Client ZIP/HTML upload card: visible only to authenticated admin; auto-hides once uploaded */}
-                {(!info?.clientReady || showReplaceUpload) && (
+                {/* Client ZIP/HTML upload card: visible only to authenticated admin; auto-hides once ready or auto-installing */}
+                {info && ((!info.clientReady && !info.clientProvisioning) || showReplaceUpload) && (
                   <section className="rounded-2xl border border-slate-800 bg-[#0E1522] p-6">
                     <div className="flex items-start justify-between gap-3">
                       <div>
@@ -822,6 +872,31 @@ export function AdminPage() {
                   </ul>
 
                   <div className="mt-6 flex flex-col gap-3">
+                    {info?.clientProvisioning && (
+                      <div className="flex items-center gap-2 rounded-lg border border-sky-400/30 bg-sky-400/10 px-3.5 py-2.5 text-xs text-sky-200">
+                        <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
+                        <span>İstemci otomatik olarak indiriliyor ve Türkçe yamalanıyor...</span>
+                      </div>
+                    )}
+
+                    {!info?.clientReady && info?.clientError && (
+                      <p className="text-xs text-amber-300">{info.clientError}</p>
+                    )}
+
+                    {!info?.clientReady && !info?.clientProvisioning && (
+                      <button
+                        type="button"
+                        onClick={() => handleAutoInstallClient(false)}
+                        disabled={startingAutoInstall}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-300 disabled:opacity-60"
+                      >
+                        <Download className="h-4 w-4" aria-hidden="true" />
+                        <span>
+                          {startingAutoInstall ? 'Başlatılıyor...' : 'Otomatik İndir ve Kur'}
+                        </span>
+                      </button>
+                    )}
+
                     <Link
                       to="/play"
                       className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-[#070B12] px-4 py-2.5 text-sm font-semibold text-slate-100 transition-colors hover:border-sky-400/60 hover:text-sky-300"
