@@ -8,8 +8,8 @@ import {Readable} from 'stream';
 import {pipeline} from 'stream/promises';
 import type {ReadableStream as WebReadableStream} from 'stream/web';
 import multer from 'multer';
-import AdmZip from 'adm-zip';
 import {patchEaglercraftClientHtml} from './server/eaglerPatcher';
+import {streamExtractZipToDir, ZipExtractError} from './server/streamingZip';
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const ROOT_DIR = process.cwd();
@@ -445,72 +445,8 @@ function copyTreeMerge(srcDir: string, destDir: string): void {
   }
 }
 
-// Isolate AdmZip buffers inside a dedicated helper so GC can reclaim ZIP memory before HTML patching
-function extractZipToStagingDir(zipFilePath: string, stagingDir: string): void {
-  const zip = new AdmZip(zipFilePath);
-  const entries = zip.getEntries();
-  if (entries.length === 0) {
-    throw new ClientInstallError('Yüklenen ZIP dosyası boş.');
-  }
-  if (entries.length > 500) {
-    throw new ClientInstallError('ZIP arşivi çok fazla dosya içeriyor.');
-  }
-
-  const MAX_UNCOMPRESSED_BYTES = 250 * 1024 * 1024;
-  let totalUncompressed = 0;
-
-  interface ValidatedEntry {
-    entry: AdmZip.IZipEntry;
-    segments: string[];
-  }
-  const validatedEntries: ValidatedEntry[] = [];
-
-  for (const entry of entries) {
-    if (entry.isDirectory) continue;
-    const normalized = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!normalized || normalized.includes('\0')) continue;
-    if (normalized.startsWith('__MACOSX/') || normalized.endsWith('/.DS_Store')) continue;
-
-    const segments = normalized.split('/').filter(Boolean);
-    if (segments.length === 0 || segments.some((s) => s === '.' || s === '..')) {
-      throw new ClientInstallError('Güvenlik ihlali: Geçersiz arşiv yolu tespit edildi.');
-    }
-
-    totalUncompressed += Math.max(0, entry.header.size || 0);
-    if (totalUncompressed > MAX_UNCOMPRESSED_BYTES) {
-      throw new ClientInstallError('Arşiv boyutu izin verilen sınırı aşıyor.');
-    }
-
-    validatedEntries.push({entry, segments});
-  }
-
-  if (validatedEntries.length === 0) {
-    throw new ClientInstallError('ZIP arşivinde geçerli istemci dosyası bulunamadı.');
-  }
-
-  const firstFolder = validatedEntries[0].segments.length > 1 ? validatedEntries[0].segments[0] : null;
-  const hasCommonWrapper =
-    firstFolder !== null &&
-    validatedEntries.every((item) => item.segments.length > 1 && item.segments[0] === firstFolder);
-
-  for (const item of validatedEntries) {
-    const relSegments = hasCommonWrapper ? item.segments.slice(1) : item.segments;
-    if (relSegments.length === 0) continue;
-    const relPath = relSegments.join('/');
-    if (relPath === 'README.md') continue;
-
-    const destPath = path.resolve(stagingDir, relPath);
-    if (!destPath.startsWith(stagingDir + path.sep)) {
-      throw new ClientInstallError('Güvenlik ihlali: Hedef dizin dışına yazım engellendi.');
-    }
-
-    fs.mkdirSync(path.dirname(destPath), {recursive: true});
-    fs.writeFileSync(destPath, item.entry.getData());
-  }
-}
-
-// Validate, extract, patch (Turkish + ZefirCraft), and atomically publish a client .zip or .html file
-function installClientFromArchiveFile(sourceFilePath: string, originalName: string): void {
+// Validate, stream-extract, stream-patch (Turkish + ZefirCraft), and atomically publish a client .zip or .html file
+async function installClientFromArchiveFile(sourceFilePath: string, originalName: string): Promise<void> {
   const lowerName = originalName.toLowerCase();
   const isZip = lowerName.endsWith('.zip');
   const isHtml = lowerName.endsWith('.html') || lowerName.endsWith('.htm');
@@ -531,7 +467,7 @@ function installClientFromArchiveFile(sourceFilePath: string, originalName: stri
     if (isHtml) {
       fs.copyFileSync(sourceFilePath, stagedIndex);
     } else {
-      extractZipToStagingDir(sourceFilePath, stagingDir);
+      await streamExtractZipToDir(sourceFilePath, stagingDir);
       if (!fs.existsSync(stagedIndex)) {
         const largestHtml = findLargestHtmlInDir(stagingDir);
         if (largestHtml) {
@@ -640,7 +576,7 @@ function ensureClientInstalledAsync(force = false): Promise<boolean> {
       const inferredName = validatedUrl.pathname.toLowerCase().endsWith('.html')
         ? 'index.html'
         : 'client.zip';
-      installClientFromArchiveFile(downloadPath, inferredName);
+      await installClientFromArchiveFile(downloadPath, inferredName);
       console.log('Eaglercraft client automatically downloaded and patched for ZefirCraft.');
       return true;
     } catch (err) {
@@ -877,7 +813,7 @@ async function startServer() {
       return;
     }
     req.setTimeout(180000);
-    uploadClientMiddleware(req, res, (uploadErr) => {
+    uploadClientMiddleware(req, res, async (uploadErr) => {
       if (uploadErr) {
         const message =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
@@ -894,7 +830,7 @@ async function startServer() {
       }
 
       try {
-        installClientFromArchiveFile(uploadedFile.path, uploadedFile.originalname);
+        await installClientFromArchiveFile(uploadedFile.path, uploadedFile.originalname);
         const clientStatus = getClientFilesStatus();
         res.json({
           ok: true,
@@ -902,7 +838,7 @@ async function startServer() {
           clientFiles: clientStatus.files,
         });
       } catch (err) {
-        if (err instanceof ClientInstallError) {
+        if (err instanceof ClientInstallError || err instanceof ZipExtractError) {
           res.status(err.statusCode).json({error: err.message});
           return;
         }
