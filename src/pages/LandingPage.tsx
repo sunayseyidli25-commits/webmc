@@ -1,8 +1,6 @@
 import {useEffect, useState} from 'react';
 import {Navbar} from '../components/Navbar';
 import {HeroSection} from '../components/HeroSection';
-import {GameModesSection} from '../components/GameModesSection';
-import {FeaturesSection} from '../components/FeaturesSection';
 import {Footer} from '../components/Footer';
 import {SnowCanvas} from '../components/SnowCanvas';
 import type {PublicServerConfig} from '../types/server';
@@ -52,10 +50,8 @@ export function LandingPage() {
       <SnowCanvas />
       <div className="relative z-20 flex min-h-screen flex-col">
         <Navbar serverName={config.serverName} />
-        <main className="flex-1">
+        <main className="flex flex-1 items-center">
           <HeroSection config={config} />
-          <GameModesSection />
-          <FeaturesSection />
         </main>
         <Footer serverName={config.serverName} showAdminEntry={config.showAdminEntry} />
       </div>

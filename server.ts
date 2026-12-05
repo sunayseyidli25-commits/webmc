@@ -5,19 +5,19 @@ import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
 import AdmZip from 'adm-zip';
-import {fileURLToPath} from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+const ROOT_DIR = process.cwd();
 
 // Directories for persisted server settings and uploaded Eaglercraft static client files
-const DATA_DIR = path.resolve(__dirname, '.data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(ROOT_DIR, '.data');
 const TMP_UPLOAD_DIR = path.join(DATA_DIR, 'tmp');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
-const CLIENT_DIR = path.resolve(__dirname, 'client');
+const CLIENT_DIR = process.env.CLIENT_DIR
+  ? path.resolve(process.env.CLIENT_DIR)
+  : path.resolve(ROOT_DIR, 'client');
 
 // Ephemeral fallback secret for signing admin Bearer tokens in memory when SESSION_SECRET is unset
 const SESSION_SECRET =
@@ -328,6 +328,17 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({limit: '32kb'}));
+
+  // Health check endpoint for Render.com zero-downtime deploys
+  app.get('/healthz', (_req, res) => {
+    res.status(200).json({ok: true});
+  });
+
+  // Prevent proxy caching of dynamic API responses
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
 
   // Public runtime configuration and live active player count
   app.get('/api/public-config', (req, res) => {
@@ -668,7 +679,7 @@ async function startServer() {
     });
   });
 
-  // Serve Eaglercraft /client/index.html with server WebSocket address pre-configured (streaming for large files)
+  // Serve Eaglercraft /client/index.html with server WebSocket address and mobile WebGL stability guard
   app.get(['/client', '/client/', '/client/index.html'], (req, res, next) => {
     const indexPath = path.join(CLIENT_DIR, 'index.html');
     if (!fs.existsSync(indexPath)) {
@@ -681,38 +692,127 @@ async function startServer() {
     }
     try {
       const config = readConfig();
-      const injection = `<script>
+      const preProfileScript = `<script>
 (function(){
-  var cfg = ${JSON.stringify({addr: config.wsUrl, name: config.serverName})};
-  window.__KUZEYMC_SERVER__ = cfg;
-  if (window.eaglercraftXOpts && typeof window.eaglercraftXOpts === 'object') {
-    window.eaglercraftXOpts.servers = [{ addr: cfg.addr, name: cfg.name }];
+  var ua = navigator.userAgent || '';
+  var isCoarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  var isMobile = /(Android|iPhone|iPad|iPod|Mobi)/i.test(ua) || isCoarse;
+  window.__KUZEYMC_MOBILE__ = isMobile;
+  if (isMobile) {
+    // Ensure direct /client/index.html mobile visits also get mobile-low + gpu=weak
+    try {
+      if (window.history && typeof window.history.replaceState === 'function') {
+        var curUrl = new URL(window.location.href);
+        var urlChanged = false;
+        if (!curUrl.searchParams.has('device')) {
+          curUrl.searchParams.set('device', 'mobile-low');
+          urlChanged = true;
+        }
+        if (!curUrl.searchParams.has('gpu')) {
+          curUrl.searchParams.set('gpu', 'weak');
+          urlChanged = true;
+        }
+        if (urlChanged) {
+          window.history.replaceState(null, '', curUrl.toString());
+        }
+      }
+    } catch (e) {}
+    // Clamp devicePixelRatio to 1 on mobile to prevent oversized Main/Depth WebGL framebuffers
+    try {
+      Object.defineProperty(window, 'devicePixelRatio', {
+        get: function () { return 1; },
+        configurable: true
+      });
+    } catch (e) {}
+    // Tune WebGL context attributes and intercept context loss on mobile GPUs
+    try {
+      var origGetContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') {
+          var nextAttrs = Object.assign({}, attrs || {}, {
+            antialias: false,
+            preserveDrawingBuffer: false,
+            powerPreference: 'default'
+          });
+          var ctx = origGetContext.call(this, type, nextAttrs) || origGetContext.call(this, type, attrs);
+          if (this && !this.__kuzeymcCtxHooked) {
+            this.__kuzeymcCtxHooked = true;
+            this.addEventListener('webglcontextlost', function (ev) {
+              try { ev.preventDefault(); } catch (err) {}
+              try {
+                if (window.parent && window.parent !== window) {
+                  window.parent.postMessage({ type: 'kuzeymc:webglcontextlost' }, window.location.origin);
+                }
+              } catch (err) {}
+            }, false);
+          }
+          return ctx;
+        }
+        return origGetContext.apply(this, arguments);
+      };
+    } catch (e) {}
   }
 })();
 </script>`;
+      const postOptsScript = `<script>
+(function(){
+  var cfg = ${JSON.stringify({addr: config.wsUrl, name: config.serverName})};
+  window.__KUZEYMC_SERVER__ = cfg;
+  var opts = window.eaglercraftXOpts;
+  if (opts && typeof opts === 'object') {
+    opts.servers = [{ addr: cfg.addr, name: cfg.name }];
+    if (window.__KUZEYMC_MOBILE__ || (window.__eaglerDeviceProfile && window.__eaglerDeviceProfile.mobile)) {
+      // Reduce mobile GPU/Wasm memory pressure to avoid GpuOutOfMemoryException
+      opts.meshWorkers = false;
+      opts.allowVoiceClient = false;
+      opts.useWebGLExt = false;
+      opts.finishOnSwap = false;
+    }
+  }
+  var rotateEl = document.getElementById('rotate_device');
+  if (rotateEl) {
+    rotateEl.innerHTML = '<div class="phone" aria-hidden="true"></div><div><strong>Ekranı Yatay Çevirin</strong>Eaglercraft telefonlarda yatay modda çalışır.</div>';
+  }
+})();
+</script>`;
+
       const stat = fs.statSync(indexPath);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
 
-      // For large self-contained builds (e.g. 74 MB 26.2 zeus), stream head and splice script at </body>
+      // For large self-contained builds (e.g. 74 MB 26.2 zeus), read only the tail and stream the rest
       if (stat.size > 4 * 1024 * 1024) {
-        const tailLen = Math.min(4096, stat.size);
+        const tailLen = Math.min(256 * 1024, stat.size);
+        const tailStart = stat.size - tailLen;
         const fd = fs.openSync(indexPath, 'r');
         const tailBuf = Buffer.alloc(tailLen);
         try {
-          fs.readSync(fd, tailBuf, 0, tailLen, stat.size - tailLen);
+          fs.readSync(fd, tailBuf, 0, tailLen, tailStart);
         } finally {
           fs.closeSync(fd);
         }
-        const tailStr = tailBuf.toString('utf8');
-        const bodyIdx = tailStr.lastIndexOf('</body>');
-        if (bodyIdx !== -1) {
-          const byteOffsetInTail = Buffer.byteLength(tailStr.slice(0, bodyIdx), 'utf8');
-          const cutOffset = stat.size - tailLen + byteOffsetInTail;
-          const remainingTail = tailStr.slice(bodyIdx);
+
+        const profMarker = Buffer.from('<script type="text/javascript" id="eagler-device-profile">');
+        const profByteIdx = tailBuf.lastIndexOf(profMarker);
+        const bodyMarker = Buffer.from('</body>');
+        const bodyByteIdx = tailBuf.lastIndexOf(bodyMarker);
+
+        const spliceByteIdx = profByteIdx !== -1 ? profByteIdx : bodyByteIdx;
+        if (spliceByteIdx !== -1) {
+          const cutOffset = tailStart + spliceByteIdx;
+          let modifiedTail = tailBuf.slice(spliceByteIdx).toString('utf8');
+          if (profByteIdx !== -1) {
+            modifiedTail = `${preProfileScript}\n${modifiedTail}`;
+          }
+          if (modifiedTail.includes('</body>')) {
+            modifiedTail = modifiedTail.replace('</body>', `${postOptsScript}\n</body>`);
+          } else {
+            modifiedTail = `${modifiedTail}\n${postOptsScript}`;
+          }
           const stream = fs.createReadStream(indexPath, {start: 0, end: cutOffset - 1});
           stream.on('error', (err) => next(err));
           stream.on('end', () => {
-            res.write(`${injection}\n${remainingTail}`);
+            res.write(modifiedTail);
             res.end();
           });
           stream.pipe(res, {end: false});
@@ -722,11 +822,19 @@ async function startServer() {
         return;
       }
 
-      const html = fs.readFileSync(indexPath, 'utf8');
-      const injectedHtml = html.includes('</body>')
-        ? html.replace('</body>', `${injection}\n</body>`)
-        : `${html}\n${injection}`;
-      res.send(injectedHtml);
+      let html = fs.readFileSync(indexPath, 'utf8');
+      if (html.includes('<script type="text/javascript" id="eagler-device-profile">')) {
+        html = html.replace(
+          '<script type="text/javascript" id="eagler-device-profile">',
+          `${preProfileScript}\n<script type="text/javascript" id="eagler-device-profile">`,
+        );
+      } else if (html.includes('</head>')) {
+        html = html.replace('</head>', `${preProfileScript}\n</head>`);
+      }
+      html = html.includes('</body>')
+        ? html.replace('</body>', `${postOptsScript}\n</body>`)
+        : `${html}\n${postOptsScript}`;
+      res.send(html);
     } catch (err) {
       next(err);
     }
@@ -736,6 +844,14 @@ async function startServer() {
   if (fs.existsSync(CLIENT_DIR)) {
     app.use('/client', express.static(CLIENT_DIR));
   }
+
+  // Return proper 404s for missing API or /client sub-resources instead of SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({error: 'Not found'});
+  });
+  app.use('/client', (_req, res) => {
+    res.status(404).send('Not found');
+  });
 
   if (!IS_PROD) {
     // Mount Vite dev middleware in development mode
@@ -747,7 +863,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     // Serve built static assets in production
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(ROOT_DIR, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
