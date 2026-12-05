@@ -405,6 +405,7 @@ function copyByteRange(srcFd: number, dstFd: number, start: number, end: number)
 function writeBase64Wrapped76(dstFd: number, data: Buffer): void {
   // 57 raw bytes = exactly 76 base64 chars (1 complete line) so chunk boundaries never split lines
   const batchBytes = 57 * 400;
+  fs.writeSync(dstFd, '\n', undefined, 'utf8');
   for (let offset = 0; offset < data.length; offset += batchBytes) {
     const slice = data.subarray(offset, Math.min(data.length, offset + batchBytes));
     const b64 = slice.toString('base64');
@@ -415,9 +416,13 @@ function writeBase64Wrapped76(dstFd: number, data: Buffer): void {
     const prefix = offset === 0 ? '' : '\n';
     fs.writeSync(dstFd, `${prefix}${lines.join('\n')}`, undefined, 'utf8');
   }
+  fs.writeSync(dstFd, '\n', undefined, 'utf8');
 }
 
-function applyHtmlTailPatches(htmlChunk: string): {text: string; changed: boolean} {
+function applyHtmlTailPatches(
+  htmlChunk: string,
+  assetsSizes?: {compressedSize: number; rawSize: number},
+): {text: string; changed: boolean} {
   let out = htmlChunk;
   let changed = false;
 
@@ -427,6 +432,26 @@ function applyHtmlTailPatches(htmlChunk: string): {text: string; changed: boolea
       'window.eaglercraftXOpts = {\n\t\t\tlang: "tr_tr",',
     );
     changed = true;
+  }
+
+  // Keep embedded server worker's hardcoded asset sizes in sync with patched assets.epk
+  if (assetsSizes) {
+    const withWorkerCompSize = out.replace(
+      /base64Bytes\(encoded,\s*\d+,\s*(\\*")asset\1\)/,
+      `base64Bytes(encoded, ${assetsSizes.compressedSize}, $1asset$1)`,
+    );
+    if (withWorkerCompSize !== out) {
+      out = withWorkerCompSize;
+      changed = true;
+    }
+    const withWorkerRawSize = out.replace(
+      /brotliDecodeInto\(brotli,\s*compressed,\s*new Uint8Array\(\d+\)\)/,
+      `brotliDecodeInto(brotli, compressed, new Uint8Array(${assetsSizes.rawSize}))`,
+    );
+    if (withWorkerRawSize !== out) {
+      out = withWorkerRawSize;
+      changed = true;
+    }
   }
 
   const titleReplaced = out.replace(
@@ -532,7 +557,12 @@ export function patchEaglercraftClientHtml(indexPath: string, rootDir: string): 
       if (n <= 0) break;
       tailRead += n;
     }
-    const tailRes = applyHtmlTailPatches(tailBuf.toString('utf8'));
+    const tailRes = applyHtmlTailPatches(
+      tailBuf.toString('utf8'),
+      assetsPatched
+        ? {compressedSize: assetsPatched.compressed.length, rawSize: assetsPatched.rawSize}
+        : undefined,
+    );
 
     if (!assetsPatched && !tailRes.changed) {
       return false;
