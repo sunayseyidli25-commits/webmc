@@ -3,6 +3,7 @@ import {Link} from 'react-router-dom';
 import {
   ArrowLeft,
   CheckCircle2,
+  Download,
   FileArchive,
   KeyRound,
   LogOut,
@@ -45,6 +46,7 @@ export function AdminPage() {
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [downloadingClient, setDownloadingClient] = useState(false);
   const [uploadMessage, setUploadMessage] = useState<{type: 'ok' | 'err'; text: string} | null>(
     null,
   );
@@ -296,6 +298,38 @@ export function AdminPage() {
     setDragging(false);
     const file = e.dataTransfer.files?.[0];
     handleUploadFile(file);
+  };
+
+  const handleDownloadClient = async () => {
+    if (!token || downloadingClient) return;
+    setDownloadingClient(true);
+    try {
+      const res = await fetch('/api/admin/download-client', {
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      if (res.status === 401) {
+        setToken(null);
+        setAuthError('Oturum süresi doldu, lütfen yeniden giriş yapın.');
+        return;
+      }
+      if (!res.ok) {
+        setUploadMessage({type: 'err', text: 'İstemci dosyası indirilemedi.'});
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'index.html';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setUploadMessage({type: 'err', text: 'Dosya indirilirken bağlantı hatası oluştu.'});
+    } finally {
+      setDownloadingClient(false);
+    }
   };
 
   const handleLogout = () => {
@@ -795,6 +829,22 @@ export function AdminPage() {
                       <Play className="h-4 w-4" aria-hidden="true" />
                       <span>İstemciyi Test Et (/play)</span>
                     </Link>
+
+                    {info?.clientReady && (
+                      <button
+                        type="button"
+                        onClick={handleDownloadClient}
+                        disabled={downloadingClient}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-800 bg-[#070B12] px-4 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-sky-400/60 hover:text-sky-300 disabled:opacity-60"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {downloadingClient
+                            ? 'İndiriliyor...'
+                            : 'Yamalı HTML İndir (GitHub client/ için)'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 </section>
               </aside>

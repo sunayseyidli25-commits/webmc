@@ -692,6 +692,19 @@ async function startServer() {
     });
   });
 
+  // Protected endpoint to download the patched /client/index.html for committing into GitHub client/
+  app.get('/api/admin/download-client', requireAdminAuth, (_req, res, next) => {
+    const indexPath = path.join(CLIENT_DIR, 'index.html');
+    if (!fs.existsSync(indexPath)) {
+      res.status(404).json({error: 'İndirilecek istemci dosyası bulunamadı.'});
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="index.html"');
+    res.setHeader('Cache-Control', 'no-store');
+    fs.createReadStream(indexPath).on('error', (err) => next(err)).pipe(res);
+  });
+
   // Serve Eaglercraft /client/index.html with server WebSocket address and mobile WebGL stability guard
   app.get(['/client', '/client/', '/client/index.html'], (req, res, next) => {
     const indexPath = path.join(CLIENT_DIR, 'index.html');
